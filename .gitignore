@@ -1,0 +1,50 @@
+# Environment variables & secrets (keep .env.example tracked)
+.env
+.env.*
+!.env.example
+backend/.env
+backend/.env.*
+!backend/.env.example
+
+# Private keys, certificates & signing keystores
+*.pem
+*.key
+*.p12
+*.jks
+*.keystore
+key.properties
+
+# Private database dumps & exports
+database/compass_data/
+*.bson
+*.archive
+dump/
+
+# Node.js
+node_modules/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+
+# Flutter / Dart / Mobile build artifacts
+frontend/.dart_tool/
+frontend/.flutter-plugins
+frontend/.flutter-plugins-dependencies
+frontend/.packages
+frontend/build/
+frontend/.idea/
+frontend/*.iml
+frontend/android/.gradle/
+frontend/android/local.properties
+frontend/android/app/debug/
+frontend/android/app/profile/
+frontend/android/app/release/
+*.apk
+*.aab
+*.ipa
+
+# OS & Editor files
+.DS_Store
+Thumbs.db
+.vscode/
+*.log
