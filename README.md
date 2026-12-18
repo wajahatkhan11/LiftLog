@@ -252,7 +252,7 @@ Base URL: `http://localhost:5000/api/v1`
 
 ### Clone & Install
 ```bash
-git clone https://github.com/<your-username>/LiftLog.git
+git clone https://github.com/wajahatkhan11/LiftLog.git
 cd LiftLog
 
 # Install backend dependencies
