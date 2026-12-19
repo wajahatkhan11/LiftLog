@@ -8,6 +8,7 @@ import '../services/api_service.dart';
 import '../theme/app_theme.dart';
 
 export '../services/api_service.dart';
+export '../services/offline_sync_store.dart';
 export '../services/nutrition_calculator.dart';
 export '../services/scanner_service.dart';
 export '../theme/app_theme.dart';

@@ -6,7 +6,9 @@ import 'package:liftlog_frontend/screens/onboarding_tutorial_screen.dart';
 import 'package:liftlog_frontend/screens/profile_setup_screen.dart';
 import 'package:liftlog_frontend/screens/signup_screen.dart';
 import 'package:liftlog_frontend/services/nutrition_calculator.dart';
+import 'package:liftlog_frontend/services/offline_sync_store.dart';
 import 'package:liftlog_frontend/services/scanner_service.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import 'package:liftlog_frontend/theme/app_theme.dart';
 import 'package:liftlog_frontend/widgets/app_drawer.dart';
 import 'package:liftlog_frontend/widgets/design_system.dart';
@@ -189,5 +191,26 @@ void main() {
     await tester.pumpAndSettle();
     expect(ThemeController.isDark, isFalse);
     expect(tester.takeException(), isNull);
+  });
+
+  test('OfflineSyncStore caches data and queues offline writes cleanly', () async {
+    SharedPreferences.setMockInitialValues({});
+    await OfflineSyncStore.writeCache('workouts', [
+      {'workoutName': 'Push Day', 'totalVolumeKg': 4200}
+    ]);
+    final cached = await OfflineSyncStore.readCache('workouts');
+    expect(cached, isA<List>());
+    expect((cached as List).first['workoutName'], 'Push Day');
+
+    await OfflineSyncStore.enqueue(
+      method: 'POST',
+      path: '/workouts',
+      body: {'workoutName': 'Offline Pull Day'},
+      label: 'Log Workout',
+    );
+    expect(await OfflineSyncStore.pendingCount(), 1);
+
+    await OfflineSyncStore.clearAllForLogout();
+    expect(await OfflineSyncStore.pendingCount(), 0);
   });
 }

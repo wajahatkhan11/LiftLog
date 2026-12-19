@@ -159,6 +159,68 @@ class _DashboardScreenState extends State<DashboardScreen> {
             child: ListView(
               padding: const EdgeInsets.fromLTRB(16, 8, 16, 28),
               children: [
+                // Offline / Pending Auto-Sync Status Banner
+                ValueListenableBuilder<int>(
+                  valueListenable: _api.pendingSyncCount,
+                  builder: (context, pending, _) {
+                    if (!_api.isOffline && pending == 0) return const SizedBox.shrink();
+                    return Container(
+                      margin: const EdgeInsets.only(bottom: 12),
+                      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+                      decoration: BoxDecoration(
+                        color: AppTheme.card(context),
+                        borderRadius: BorderRadius.circular(AppTheme.radiusMd),
+                        border: Border.all(
+                          color: _api.isOffline ? AppTheme.warningOrange : AppTheme.primaryLime,
+                          width: 1.2,
+                        ),
+                      ),
+                      child: Row(
+                        children: [
+                          Icon(
+                            _api.isOffline ? Icons.cloud_off_rounded : Icons.sync_rounded,
+                            color: _api.isOffline ? AppTheme.warningOrange : AppTheme.accent(context),
+                            size: 20,
+                          ),
+                          const SizedBox(width: 10),
+                          Expanded(
+                            child: Text(
+                              pending > 0
+                                  ? "$pending offline update(s) queued — auto-syncs when server is online."
+                                  : "Offline Mode — showing cached data. Changes will sync when server turns on.",
+                              style: TextStyle(
+                                color: AppTheme.ink(context),
+                                fontSize: 12.5,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                          ),
+                          TextButton(
+                            onPressed: () async {
+                              final synced = await _api.syncPendingChanges();
+                              if (!context.mounted) return;
+                              if (synced > 0) {
+                                ScaffoldMessenger.of(context).showSnackBar(
+                                  SnackBar(content: Text("Synced $synced offline update(s) to MongoDB!")),
+                                );
+                              }
+                              _loadDashboardData();
+                            },
+                            child: Text(
+                              "Sync Now",
+                              style: TextStyle(
+                                color: AppTheme.accent(context),
+                                fontWeight: FontWeight.w800,
+                                fontSize: 12.5,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    );
+                  },
+                ),
+
                 if (_user != null &&
                     (_user!["weightKg"] == null ||
                         _user!["heightCm"] == null ||
