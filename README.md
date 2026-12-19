@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="docs/liftlog_cover.png" alt="LiftLog — Train Smarter. Track Everything." width="100%" />
+</p>
+
 # LiftLog — Train Smarter. Track Everything.
 
 [![Flutter](https://img.shields.io/badge/Flutter-3.x-02569B?logo=flutter&logoColor=white)](https://flutter.dev)
