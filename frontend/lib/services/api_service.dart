@@ -3,6 +3,8 @@ import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
 import 'offline_sync_store.dart';
+import 'offline_starter_data.dart';
+import 'nutrition_calculator.dart';
 
 /// SDK-friendly LiftLog API Client using versioned /api/v1/* endpoints, JWT Bearer auth,
 /// local offline caching, and automatic background sync when the server comes back online.
@@ -79,8 +81,26 @@ class ApiService {
       }
 
       final token = prefs.getString(_tokenKey);
-      if (token == null || token.isEmpty) {
+      final pendingReg = await OfflineSyncStore.readPendingRegistration();
+      if ((token == null || token.isEmpty) && pendingReg == null) {
         isLoggedIn = false;
+        return false;
+      }
+
+      // Account was created offline and hasn't registered with MongoDB yet
+      if ((token == null || token.isEmpty) && pendingReg != null) {
+        final cached = await OfflineSyncStore.readCachedUser();
+        if (cached != null) {
+          userId = cached["userId"] ?? "";
+          userName = cached["name"] ?? "";
+          userEmail = cached["email"] ?? "";
+          isLoggedIn = true;
+          isOffline = true;
+          _syncProfileFlag(cached);
+          // Try syncing now in case the backend server is currently online
+          syncPendingChanges();
+          return true;
+        }
         return false;
       }
 
@@ -174,12 +194,14 @@ class ApiService {
     }
   }
 
-  /// Replay all queued offline mutations to the backend API -> MongoDB.
-  /// Returns the number of operations synced.
+  /// Replay pending offline registration (if any) and all queued offline mutations
+  /// to the backend API -> MongoDB. Returns total synced operations.
   Future<int> syncPendingChanges() async {
-    if (_isSyncing || _authToken == null || _authToken!.isEmpty) return 0;
+    if (_isSyncing) return 0;
+
+    final pendingReg = await OfflineSyncStore.readPendingRegistration();
     final queue = await OfflineSyncStore.getQueue();
-    if (queue.isEmpty) {
+    if (pendingReg == null && queue.isEmpty) {
       pendingSyncCount.value = 0;
       return 0;
     }
@@ -189,9 +211,58 @@ class ApiService {
 
     _isSyncing = true;
     int syncedCount = 0;
-    final remaining = <Map<String, dynamic>>[];
 
     try {
+      // Step 1: Sync offline-created account first so we get a real JWT token
+      if (pendingReg != null) {
+        try {
+          final regRes = await http
+              .post(
+                Uri.parse("$_v1/auth/register"),
+                headers: {"Content-Type": "application/json", "Accept": "application/json"},
+                body: jsonEncode(pendingReg),
+              )
+              .timeout(const Duration(seconds: 6));
+
+          if (regRes.statusCode == 201) {
+            final json = jsonDecode(regRes.body);
+            final data = json["data"];
+            await _saveSession(data["token"], data["user"]);
+            await OfflineSyncStore.clearPendingRegistration();
+            syncedCount++;
+          } else if (regRes.statusCode == 409) {
+            // Email already exists on server — try logging in with the same credentials
+            final loginRes = await http
+                .post(
+                  Uri.parse("$_v1/auth/login"),
+                  headers: {"Content-Type": "application/json", "Accept": "application/json"},
+                  body: jsonEncode({
+                    "email": pendingReg["email"],
+                    "password": pendingReg["password"],
+                  }),
+                )
+                .timeout(const Duration(seconds: 6));
+            if (loginRes.statusCode == 200) {
+              final json = jsonDecode(loginRes.body);
+              final data = json["data"];
+              await _saveSession(data["token"], data["user"]);
+              await OfflineSyncStore.clearPendingRegistration();
+              syncedCount++;
+            }
+          }
+        } catch (_) {
+          isOffline = true;
+          return syncedCount;
+        }
+      }
+
+      if (_authToken == null || _authToken!.isEmpty) {
+        await _refreshPendingCount();
+        return syncedCount;
+      }
+
+      // Step 2: Replay queued offline mutations with the real JWT token
+      final remaining = <Map<String, dynamic>>[];
       for (int i = 0; i < queue.length; i++) {
         final item = queue[i];
         final method = (item["method"] ?? "POST").toString().toUpperCase();
@@ -220,12 +291,9 @@ class ApiService {
           if (res.statusCode >= 200 && res.statusCode < 300) {
             syncedCount++;
           } else if (res.statusCode == 401 || res.statusCode >= 500) {
-            // Keep item for retry later
             remaining.add(item);
           }
-          // 400/404/409 conflicts are dropped so queue doesn't deadlock
         } catch (_) {
-          // Lost connection mid-sync: keep current and all subsequent items
           remaining.addAll(queue.sublist(i));
           isOffline = true;
           break;
@@ -233,7 +301,7 @@ class ApiService {
       }
 
       await OfflineSyncStore.saveQueue(remaining);
-      pendingSyncCount.value = remaining.length;
+      await _refreshPendingCount();
     } finally {
       _isSyncing = false;
     }
@@ -273,7 +341,7 @@ class ApiService {
             headers: {"Content-Type": "application/json", "Accept": "application/json"},
             body: jsonEncode(userData),
           )
-          .timeout(const Duration(seconds: 8));
+          .timeout(const Duration(seconds: 4));
 
       final json = jsonDecode(res.body);
       if (res.statusCode == 201 && json["success"] == true) {
@@ -283,7 +351,46 @@ class ApiService {
       }
       return {"success": false, "message": json["message"] ?? "Registration failed."};
     } catch (_) {
-      return {"success": false, "message": "Cannot connect to server. Please check backend connection."};
+      // Server is OFF: create a working offline account and queue MongoDB registration
+      final now = DateTime.now();
+      final localUser = <String, dynamic>{
+        "userId": "offline_${now.millisecondsSinceEpoch}",
+        "name": (userData["name"] ?? "Athlete").toString().trim(),
+        "email": (userData["email"] ?? "").toString().trim().toLowerCase(),
+        "age": null,
+        "gender": null,
+        "weightKg": null,
+        "heightCm": null,
+        "fitnessGoal": null,
+        "activityLevel": null,
+        "dailyCalorieTarget": 2400,
+        "dailyProteinTarget": 150,
+        "profileCompleted": false,
+        "offlineAccount": true,
+        "createdAt": now.toIso8601String(),
+      };
+
+      userId = localUser["userId"];
+      userName = localUser["name"];
+      userEmail = localUser["email"];
+      isLoggedIn = true;
+      isOffline = true;
+      needsProfileSetup = true;
+
+      await OfflineSyncStore.saveCachedUser(localUser);
+      await OfflineSyncStore.writeCache("user_profile", localUser);
+      await OfflineSyncStore.savePendingRegistration({
+        "name": localUser["name"],
+        "email": localUser["email"],
+        "password": userData["password"],
+      });
+      await _refreshPendingCount();
+
+      return {
+        "success": true,
+        "offline": true,
+        "message": "Account created offline! It will sync to MongoDB when the server turns on.",
+      };
     }
   }
 
@@ -416,19 +523,17 @@ class ApiService {
       isOffline = true;
     }
 
-    // Offline local search over cached catalog
+    // Offline local search over cached catalog (or bundled starter catalog if brand-new install)
     final cached = await OfflineSyncStore.readCache("food_catalog");
-    if (cached is List) {
-      final q = (query ?? "").trim().toLowerCase();
-      return cached.where((item) {
-        if (item is! Map) return false;
-        if (category != null && category != "All" && item["category"] != category) return false;
-        if (q.isEmpty) return true;
-        final hay = "${item["productName"] ?? ""} ${item["brand"] ?? ""}".toLowerCase();
-        return hay.contains(q);
-      }).toList();
-    }
-    return [];
+    final sourceList = (cached is List && cached.isNotEmpty) ? cached : OfflineStarterData.defaultFoods;
+    final q = (query ?? "").trim().toLowerCase();
+    return sourceList.where((item) {
+      if (item is! Map) return false;
+      if (category != null && category != "All" && item["category"] != category) return false;
+      if (q.isEmpty) return true;
+      final hay = "${item["productName"] ?? ""} ${item["brand"] ?? ""}".toLowerCase();
+      return hay.contains(q);
+    }).toList();
   }
 
   Future<List<dynamic>> getFoodCategories() async {
@@ -463,15 +568,14 @@ class ApiService {
         "message": json["message"] ?? "Product not found. Would you like to search manually?",
       };
     } catch (_) {
-      // Offline fallback: check cached food_catalog by barcode or productId
+      // Offline fallback: check cached food_catalog or bundled starter catalog
       final cached = await OfflineSyncStore.readCache("food_catalog");
-      if (cached is List) {
-        for (final item in cached) {
-          if (item is Map<String, dynamic> &&
-              (item["barcode"]?.toString() == trimmed ||
-                  "liftlog:product:${item["productId"]}" == trimmed)) {
-            return {"found": true, "product": item};
-          }
+      final sourceList = (cached is List && cached.isNotEmpty) ? cached : OfflineStarterData.defaultFoods;
+      for (final item in sourceList) {
+        if (item is Map<String, dynamic> &&
+            (item["barcode"]?.toString() == trimmed ||
+                "liftlog:product:${item["productId"]}" == trimmed)) {
+          return {"found": true, "product": item};
         }
       }
       return {
@@ -522,7 +626,22 @@ class ApiService {
       isOffline = true;
     }
     final cached = await OfflineSyncStore.readCache(key);
-    return cached is Map<String, dynamic> ? cached : null;
+    if (cached is Map<String, dynamic>) return cached;
+    final todayStr = date ?? DateTime.now().toIso8601String().split("T")[0];
+    final user = await OfflineSyncStore.readCachedUser();
+    return {
+      "date": todayStr,
+      "totals": {"calories": 0, "protein": 0.0, "carbohydrates": 0.0, "fat": 0.0, "entriesCount": 0},
+      "targets": {
+        "calories": user?["dailyCalorieTarget"] ?? 2400,
+        "protein": user?["dailyProteinTarget"] ?? 150,
+        "carbohydrates": 280,
+        "fat": 70,
+      },
+      "remainingCalories": user?["dailyCalorieTarget"] ?? 2400,
+      "mealsBreakdown": [],
+      "entries": [],
+    };
   }
 
   Future<List<dynamic>> getNutritionHistory({int days = 7}) async {
@@ -560,11 +679,84 @@ class ApiService {
         body: entryData,
         label: "Log Food Entry",
       );
+
+      // Optimistically update local daily nutrition cache so totals update immediately offline
+      final dateStr = (entryData["date"] ?? DateTime.now().toIso8601String().split("T")[0]).toString();
+      final cacheKey = "daily_nutrition_$dateStr";
+      final existingDaily = (await getDailyNutrition(date: dateStr)) ?? {};
+      final entries = List<dynamic>.from((existingDaily["entries"] as List?) ?? []);
+
+      Map<String, dynamic>? matchedProduct;
+      if (entryData["productId"] != null) {
+        final catalog = (await OfflineSyncStore.readCache("food_catalog")) as List? ?? OfflineStarterData.defaultFoods;
+        for (final item in catalog) {
+          if (item is Map<String, dynamic> && item["productId"] == entryData["productId"]) {
+            matchedProduct = item;
+            break;
+          }
+        }
+      }
+
+      final qty = (entryData["quantity"] as num?)?.toDouble() ?? 1.0;
+      final mode = (entryData["entryMode"] ?? "servings").toString();
+      MacroResult macros;
+      if (matchedProduct != null) {
+        macros = mode == "grams"
+            ? NutritionCalculator.fromPer100g(per100g: matchedProduct["per100g"] ?? {}, grams: qty)
+            : NutritionCalculator.fromServings(perServing: matchedProduct["perServing"] ?? {}, servings: qty);
+      } else {
+        macros = MacroResult(
+          calories: ((entryData["calories"] as num?)?.toDouble() ?? 0).round(),
+          protein: (entryData["protein"] as num?)?.toDouble() ?? 0,
+          carbohydrates: (entryData["carbohydrates"] as num?)?.toDouble() ?? 0,
+          fat: (entryData["fat"] as num?)?.toDouble() ?? 0,
+        );
+      }
+
+      final localEntry = {
+        "_id": "local_food_${DateTime.now().millisecondsSinceEpoch}",
+        "productName": matchedProduct?["productName"] ?? entryData["productName"] ?? "Food Item",
+        "brand": matchedProduct?["brand"] ?? entryData["brand"] ?? "Custom",
+        "mealType": entryData["mealType"] ?? "Lunch",
+        "entryMode": mode,
+        "quantity": qty,
+        "servingSizeLabel": matchedProduct?["servingSizeLabel"] ?? "1 serving",
+        "calories": macros.calories,
+        "protein": macros.protein,
+        "carbohydrates": macros.carbohydrates,
+        "fat": macros.fat,
+        "pendingSync": true,
+      };
+      entries.insert(0, localEntry);
+
+      int totalCal = 0;
+      double totalPro = 0, totalCarb = 0, totalFat = 0;
+      for (final e in entries) {
+        totalCal += (e["calories"] as num?)?.toInt() ?? 0;
+        totalPro += (e["protein"] as num?)?.toDouble() ?? 0;
+        totalCarb += (e["carbohydrates"] as num?)?.toDouble() ?? 0;
+        totalFat += (e["fat"] as num?)?.toDouble() ?? 0;
+      }
+
+      final updatedDaily = {
+        ...existingDaily,
+        "date": dateStr,
+        "totals": {
+          "calories": totalCal,
+          "protein": (totalPro * 10).roundToDouble() / 10,
+          "carbohydrates": (totalCarb * 10).roundToDouble() / 10,
+          "fat": (totalFat * 10).roundToDouble() / 10,
+          "entriesCount": entries.length,
+        },
+        "entries": entries,
+      };
+      await OfflineSyncStore.writeCache(cacheKey, updatedDaily);
       await _refreshPendingCount();
       return {
         "success": true,
         "offlineQueued": true,
         "message": "Saved offline — will sync to MongoDB when server is back on.",
+        "data": localEntry,
       };
     }
   }
@@ -688,16 +880,14 @@ class ApiService {
     }
 
     final cached = await OfflineSyncStore.readCache("exercises");
-    if (cached is List) {
-      final q = (query ?? "").trim().toLowerCase();
-      return cached.where((e) {
-        if (e is! Map) return false;
-        if (muscleGroup != null && muscleGroup != "All" && e["muscleGroup"] != muscleGroup) return false;
-        if (q.isEmpty) return true;
-        return (e["name"] ?? "").toString().toLowerCase().contains(q);
-      }).toList();
-    }
-    return [];
+    final sourceList = (cached is List && cached.isNotEmpty) ? cached : OfflineStarterData.defaultExercises;
+    final q = (query ?? "").trim().toLowerCase();
+    return sourceList.where((e) {
+      if (e is! Map) return false;
+      if (muscleGroup != null && muscleGroup != "All" && e["muscleGroup"] != muscleGroup) return false;
+      if (q.isEmpty) return true;
+      return (e["name"] ?? "").toString().toLowerCase().contains(q);
+    }).toList();
   }
 
   Future<bool> createExercise(Map<String, dynamic> data) async {
@@ -894,7 +1084,39 @@ class ApiService {
       isOffline = true;
     }
     final cached = await OfflineSyncStore.readCache("dashboard_summary");
-    return cached is Map<String, dynamic> ? cached : null;
+    if (cached is Map<String, dynamic>) return cached;
+
+    // Build clean offline summary for brand-new offline users from local caches
+    final localWorkouts = (await OfflineSyncStore.readCache("workouts")) as List? ?? [];
+    final todayStr = DateTime.now().toIso8601String().split("T")[0];
+    final localDaily = await getDailyNutrition(date: todayStr);
+    final user = await OfflineSyncStore.readCachedUser();
+    final totals = (localDaily?["totals"] as Map<String, dynamic>?) ?? {};
+    final targets = (localDaily?["targets"] as Map<String, dynamic>?) ?? {};
+
+    return {
+      "totalWorkouts": localWorkouts.length,
+      "workoutsThisWeek": localWorkouts.length,
+      "todayWorkoutsCount": localWorkouts.length,
+      "todayWorkoutVolumeKg": 0,
+      "totalVolumeKg": 0,
+      "latestWeightKg": user?["weightKg"],
+      "nutritionToday": {
+        "date": todayStr,
+        "calories": totals["calories"] ?? 0,
+        "protein": totals["protein"] ?? 0,
+        "carbs": totals["carbohydrates"] ?? 0,
+        "fat": totals["fat"] ?? 0,
+        "entriesCount": totals["entriesCount"] ?? 0,
+        "targetCalories": targets["calories"] ?? user?["dailyCalorieTarget"] ?? 2400,
+        "targetProtein": targets["protein"] ?? user?["dailyProteinTarget"] ?? 150,
+        "targetCarbs": targets["carbohydrates"] ?? 280,
+        "targetFat": targets["fat"] ?? 70,
+      },
+      "recentPRs": [],
+      "recentWorkouts": localWorkouts.take(3).toList(),
+      "recentFoodLogs": ((localDaily?["entries"] as List?) ?? []).take(4).toList(),
+    };
   }
 
   Future<List<dynamic>> getMuscleGroupStats() async {

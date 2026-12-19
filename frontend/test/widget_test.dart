@@ -1,3 +1,4 @@
+import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:liftlog_frontend/main.dart';
@@ -5,6 +6,7 @@ import 'package:liftlog_frontend/screens/login_screen.dart';
 import 'package:liftlog_frontend/screens/onboarding_tutorial_screen.dart';
 import 'package:liftlog_frontend/screens/profile_setup_screen.dart';
 import 'package:liftlog_frontend/screens/signup_screen.dart';
+import 'package:liftlog_frontend/services/api_service.dart';
 import 'package:liftlog_frontend/services/nutrition_calculator.dart';
 import 'package:liftlog_frontend/services/offline_sync_store.dart';
 import 'package:liftlog_frontend/services/scanner_service.dart';
@@ -212,5 +214,62 @@ void main() {
 
     await OfflineSyncStore.clearAllForLogout();
     expect(await OfflineSyncStore.pendingCount(), 0);
+  });
+
+  test('100%-offline signup, profile setup, food search, barcode & logging work when server is OFF', () async {
+    SharedPreferences.setMockInitialValues({});
+    await HttpOverrides.runZoned(() async {
+      final api = ApiService();
+      // Point to an unreachable port (simulating backend server turned OFF)
+      await api.setBaseUrl('http://127.0.0.1:59999');
+
+      // 1. Offline Sign Up succeeds & prompts for profile setup
+      final reg = await api.register({
+        'name': 'Offline Athlete',
+        'email': 'offline.test@liftlog.com',
+        'password': 'Password123',
+      });
+      expect(reg['success'], isTrue);
+      expect(reg['offline'], isTrue);
+      expect(api.isLoggedIn, isTrue);
+      expect(api.needsProfileSetup, isTrue);
+
+      // 2. Offline Profile Setup queues update and clears needsProfileSetup
+      final updated = await api.updateUserProfile({
+        'age': 21,
+        'weightKg': 74.0,
+        'heightCm': 176.0,
+        'gender': 'Male',
+        'fitnessGoal': 'muscle_gain',
+      });
+      expect(updated, isTrue);
+      expect(api.needsProfileSetup, isFalse);
+
+      // 3. Offline Food Search & Barcode Lookup work using bundled starter catalog
+      final laysResults = await api.searchFoods(query: 'Lays');
+      expect(laysResults.length, greaterThanOrEqualTo(2));
+      final barcodeRes = await api.lookupBarcode('0028400090858');
+      expect(barcodeRes['found'], isTrue);
+
+      // 4. Offline Food Log updates local daily nutrition totals immediately
+      final logRes = await api.addFoodEntry({
+        'productId': 'lays_classic_salted',
+        'mealType': 'Snack',
+        'entryMode': 'grams',
+        'quantity': 28,
+      });
+      expect(logRes['success'], isTrue);
+      expect(logRes['offlineQueued'], isTrue);
+
+      // 5. Offline Dashboard Summary builds cleanly without errors
+      final summary = await api.getDashboardSummary();
+      expect(summary, isNotNull);
+      expect(summary!['latestWeightKg'], 74.0);
+      expect(summary['nutritionToday']['calories'], 150);
+
+      // Pending sync count includes registration + profile + food entry
+      expect(await OfflineSyncStore.pendingCount(), 3);
+      await api.logout();
+    }, createHttpClient: (_) => throw const SocketException('Server offline'));
   });
 }

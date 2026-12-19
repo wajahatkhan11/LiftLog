@@ -8,6 +8,7 @@ class OfflineSyncStore {
   static const String _cachePrefix = "liftlog_cache_";
   static const String _queueKey = "liftlog_pending_sync_queue_v1";
   static const String _cachedUserKey = "liftlog_cached_user_v1";
+  static const String _pendingRegKey = "liftlog_pending_registration_v1";
 
   /// Save any JSON-serializable response under a cache key.
   static Future<void> writeCache(String key, dynamic data) async {
@@ -98,9 +99,37 @@ class OfflineSyncStore {
     } catch (_) {}
   }
 
+  /// Temporarily hold an offline sign-up payload ONLY until synced to MongoDB (immediately cleared after sync).
+  static Future<void> savePendingRegistration(Map<String, dynamic> regData) async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString(_pendingRegKey, jsonEncode(regData));
+    } catch (_) {}
+  }
+
+  static Future<Map<String, dynamic>?> readPendingRegistration() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final raw = prefs.getString(_pendingRegKey);
+      if (raw == null || raw.isEmpty) return null;
+      final decoded = jsonDecode(raw);
+      return decoded is Map<String, dynamic> ? decoded : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  static Future<void> clearPendingRegistration() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.remove(_pendingRegKey);
+    } catch (_) {}
+  }
+
   static Future<int> pendingCount() async {
     final q = await getQueue();
-    return q.length;
+    final hasReg = (await readPendingRegistration()) != null ? 1 : 0;
+    return q.length + hasReg;
   }
 
   static Future<void> clearAllForLogout() async {
@@ -108,6 +137,7 @@ class OfflineSyncStore {
       final prefs = await SharedPreferences.getInstance();
       await prefs.remove(_cachedUserKey);
       await prefs.remove(_queueKey);
+      await prefs.remove(_pendingRegKey);
       for (final key in prefs.getKeys().toList()) {
         if (key.startsWith(_cachePrefix)) {
           await prefs.remove(key);
